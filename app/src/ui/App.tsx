@@ -70,10 +70,13 @@ import {
 import { LocalStorageAdapter } from "../storage/localStorageAdapter";
 import {
   checkSharedAccess,
+  checkSharedLoginAvailability,
   deleteSharedSession,
   deleteTransferSession,
+  isSharedServiceUnavailable,
   listSharedSessions,
   listTransferSessions,
+  SharedRequestError,
   type SharedSession,
   type TransferSession,
   uploadTransferSession,
@@ -1695,6 +1698,28 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 }
 
 const savedLoginKey = "londoner.sharedLogin";
+const emergencyUsers = new Set(["ww", "wzs", "sxr", "ybh"]);
+type SharedCredentials = { u: string; p: string };
+type SharedLogin = { mode: "online"; credentials: SharedCredentials } | { mode: "emergency"; username: string };
+
+function readSavedSharedCredentials(): SharedCredentials | null {
+  try {
+    const value = JSON.parse(localStorage.getItem(savedLoginKey) ?? "null");
+    return typeof value?.u === "string" && value.u.trim() && typeof value.p === "string" && value.p
+      ? { u: value.u.trim(), p: value.p } : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSharedCredentials(credentials?: SharedCredentials) {
+  try {
+    if (credentials) localStorage.setItem(savedLoginKey, JSON.stringify(credentials));
+    else localStorage.removeItem(savedLoginKey);
+  } catch {
+    // Login still works when the browser disables persistent storage.
+  }
+}
 const onlySupportedKeyboardMode: KeyboardMode = "digits";
 
 export function App({ active = true, onReturnToLobby }: { active?: boolean; onReturnToLobby?: () => void } = {}) {
@@ -1958,10 +1983,17 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
   const [allSavedSessions, setAllSavedSessions] = useState<SavedSession[]>([]);
   const [betsManageOpen, setBetsManageOpen] = useState(false);
   const [dataText, setDataText] = useState("");
-  const [sharedUsername, setSharedUsername] = useState("");
-  const [sharedPassword, setSharedPassword] = useState("");
-  const [sharedConnected, setSharedConnected] = useState(false);
+  const [sharedLogin, setSharedLogin] = useState<SharedLogin | null>(null);
+  const sharedConnected = sharedLogin?.mode === "online";
+  const sharedEmergency = sharedLogin?.mode === "emergency";
+  const sharedUsername = sharedLogin?.mode === "online" ? sharedLogin.credentials.u : sharedLogin?.username ?? "";
+  const sharedPassword = sharedLogin?.mode === "online" ? sharedLogin.credentials.p : "";
+  const [draftSharedUsername, setDraftSharedUsername] = useState("");
+  const [draftSharedPassword, setDraftSharedPassword] = useState("");
+  const [sharedLoginPending, setSharedLoginPending] = useState(false);
   const [sharedLoginOpen, setSharedLoginOpen] = useState(false);
+  const sharedLoginAttempt = useRef(0);
+  const autoLoginRequest = useRef<Promise<SharedCredentials | null> | null>(null);
   const postLoginAction = useRef<((u: string, p: string) => void) | null>(null);
   const [sharedLoading, setSharedLoading] = useState(false);
   const [sharedSessions, setSharedSessions] = useState<SharedSession[]>([]);
@@ -1975,9 +2007,9 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
   // 优选号算法逻辑保留用于研究/回测，但当前 UI 暂时隐藏，不对任何用户开放。
   const canUsePreferredNumber = false;
   const sharedUsernameNormalized = sharedUsername.trim().toLowerCase();
-  const canUseSmartSignals = sharedConnected;
+  const canUseSmartSignals = sharedLogin !== null;
   const canUseQuality124 = canUseSmartSignals && ["ww", "wzs"].includes(sharedUsernameNormalized);
-  const canUseSimulator = sharedConnected && ["ww", "wzs", "srx", "sxr", "ybh"].includes(sharedUsernameNormalized);
+  const canUseSimulator = canUseSmartSignals && ["ww", "wzs", "srx", "sxr", "ybh"].includes(sharedUsernameNormalized);
   const simulatorDesktopMode = !simulateIPhone && (simulatorDeviceMode === "desktop" || (simulatorDeviceMode === "auto" && detectDesktopDevice()));
   const simulatorUsesDesktopLayout = simulatorDesktopMode;
   const simulatorDesktopWorkspaceActive = canUseSimulator && simulatorOpen && simulatorUsesDesktopLayout;
@@ -2059,7 +2091,7 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
     table: "桌子",
     find: "Sands",
   };
-  const canViewSixStatsPanel = sharedConnected;
+  const canViewSixStatsPanel = canUseSmartSignals;
   const simulatorNumbers = useMemo(
     () => [...numbers, ...redoNumbers.slice().reverse()],
     [numbers, redoNumbers],
@@ -3231,7 +3263,7 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
   }, [keyboardMode]);
 
   useEffect(() => {
-    void tryAutoLogin().then((creds) => { if (creds) setSharedConnected(true); });
+    void tryAutoLogin();
   }, []);
 
   useEffect(() => {
@@ -4356,8 +4388,9 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
     return list;
   }
 
-  async function refreshSharedSessions(username = sharedUsername, password = sharedPassword) {
+  async function refreshSharedSessions(username = sharedUsername, password = sharedPassword, isCurrent = () => true) {
     const list = await listSharedSessions(username.trim(), password);
+    if (!isCurrent()) return;
     setSharedSessions(list);
     setSelectedSharedSessionIds((current) => current.filter((id) => list.some((s) => s.id === id)));
   }
@@ -4467,7 +4500,7 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
     setSelectedSessionIds([]);
     setDataTab("local");
     setDataViewOpen(true);
-    if (!sharedConnected) void tryAutoLogin().then((creds) => { if (creds) setSharedConnected(true); });
+    if (!sharedLogin && !sharedLoginOpen) void tryAutoLogin();
   }
 
   function openPendingFeature(name: string) {
@@ -4649,71 +4682,155 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
     setNoticeDialog({ title: "输入数据", message: `已输入 ${parsed.numbers.length} 个数字。` });
   }
 
-  async function tryAutoLogin(): Promise<{ u: string; p: string } | null> {
-    try {
-      const raw = localStorage.getItem(savedLoginKey);
-      if (!raw) return null;
-      const creds = JSON.parse(raw) as { u: string; p: string };
-      const allowed = await checkSharedAccess(creds.u, creds.p);
-      if (!allowed) {
-        localStorage.removeItem(savedLoginKey);
+  function rejectSharedCredentials(username: string) {
+    if (readSavedSharedCredentials()?.u === username) saveSharedCredentials();
+  }
+
+  function acceptOnlineLogin(credentials: SharedCredentials) {
+    saveSharedCredentials(credentials);
+    setSharedLogin({ mode: "online", credentials });
+  }
+
+  function tryAutoLogin(): Promise<SharedCredentials | null> {
+    if (autoLoginRequest.current) return autoLoginRequest.current;
+    const credentials = readSavedSharedCredentials();
+    if (!credentials) return Promise.resolve(null);
+    const attempt = sharedLoginAttempt.current;
+    const isCurrent = () => sharedLoginAttempt.current === attempt;
+    const request = (async () => {
+      try {
+        const allowed = await checkSharedAccess(credentials.u, credentials.p);
+        if (!isCurrent()) return null;
+        if (!allowed) {
+          rejectSharedCredentials(credentials.u);
+          return null;
+        }
+        acceptOnlineLogin(credentials);
+        await refreshSharedSessions(credentials.u, credentials.p, isCurrent).catch(() => {});
+        return isCurrent() ? credentials : null;
+      } catch {
         return null;
       }
-      setSharedUsername(creds.u);
-      setSharedPassword(creds.p);
-      setSharedConnected(true);
-      await refreshSharedSessions(creds.u, creds.p);
-      return creds;
-    } catch {
-      return null;
+    })();
+    autoLoginRequest.current = request;
+    void request.finally(() => { if (autoLoginRequest.current === request) autoLoginRequest.current = null; });
+    return request;
+  }
+
+  function openSharedLogin() {
+    sharedLoginAttempt.current++;
+    autoLoginRequest.current = null;
+    setSharedLoginPending(false);
+    setDraftSharedUsername(sharedUsername || readSavedSharedCredentials()?.u || "");
+    setDraftSharedPassword("");
+    setSharedLoginOpen(true);
+  }
+
+  function closeSharedLogin() {
+    sharedLoginAttempt.current++;
+    postLoginAction.current = null;
+    setSharedLoginPending(false);
+    setDraftSharedPassword("");
+    setSharedLoginOpen(false);
+  }
+
+  function signOutSharedData() {
+    closeSharedLogin();
+    autoLoginRequest.current = null;
+    saveSharedCredentials();
+    setSharedLogin(null);
+    setSharedSessions([]);
+    setSelectedSharedSessionIds([]);
+    setTransferSessions([]);
+    setSelectedTransferIds([]);
+    setTableTransferSession(null);
+    setTableTransferSelected(false);
+  }
+
+  async function connectEmergencyMode() {
+    if (sharedLoginPending || sharedConnected) return;
+    const username = draftSharedUsername.trim();
+    if (!emergencyUsers.has(username) || draftSharedPassword !== username) {
+      setNoticeDialog({ title: "应急登录失败", message: "应急用户名或密码不正确。" });
+      return;
+    }
+
+    const attempt = ++sharedLoginAttempt.current;
+    const isCurrent = () => sharedLoginAttempt.current === attempt;
+    setSharedLoginPending(true);
+    try {
+      await checkSharedLoginAvailability();
+      if (isCurrent()) {
+        setNoticeDialog({ title: "共享库可连接", message: "请使用正常账号密码登录共享库。" });
+      }
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (!isSharedServiceUnavailable(error)) {
+        setNoticeDialog({ title: "应急登录失败", message: formatSharedLoginFailure(error) });
+        return;
+      }
+      setSharedLogin({ mode: "emergency", username });
+      closeSharedLogin();
+      setNoticeDialog({ title: "已进入本机应急模式", message: "可以继续使用本机轮盘。共享数据和跨设备传输需要正常登录。" });
+    } finally {
+      if (isCurrent()) setSharedLoginPending(false);
     }
   }
 
   async function connectSharedData() {
-    const username = sharedUsername.trim();
-    if (!username || !sharedPassword) {
-      setNoticeDialog({ title: "共享数据", message: "请先输入用户名和密码。" });
-      return;
-    }
-
-    setSharedLoading(true);
+    const username = draftSharedUsername.trim();
+    const password = draftSharedPassword;
+    if (sharedLoginPending || !username || !password) return;
+    const attempt = ++sharedLoginAttempt.current;
+    const isCurrent = () => sharedLoginAttempt.current === attempt;
+    setSharedLoginPending(true);
     try {
-      const allowed = await checkSharedAccess(username, sharedPassword);
-      if (!allowed) {
-        setSharedConnected(false);
-        localStorage.removeItem(savedLoginKey);
-        setNoticeDialog({
-          title: "共享数据",
-          message: formatSharedLoginError("用户名或密码不正确。", "checkSharedAccess returned false"),
-        });
+      let allowed: boolean;
+      try {
+        allowed = await checkSharedAccess(username, password);
+      } catch (error) {
+        if (!isCurrent()) return;
+        const hint = isSharedServiceUnavailable(error) ? "\n指定账号可以选择应急登录，继续使用本机功能。" : "";
+        setNoticeDialog({ title: "登录失败", message: `${formatSharedLoginFailure(error)}${hint}` });
         return;
       }
-      localStorage.setItem(savedLoginKey, JSON.stringify({ u: username, p: sharedPassword }));
-      setSharedConnected(true);
-      await refreshSharedSessions(username, sharedPassword);
+      if (!isCurrent()) return;
+      if (!allowed) {
+        rejectSharedCredentials(username);
+        setNoticeDialog({ title: "登录失败", message: "用户名或密码不正确。" });
+        return;
+      }
+      acceptOnlineLogin({ u: username, p: password });
       const action = postLoginAction.current;
       postLoginAction.current = null;
       setSharedLoginOpen(false);
-      action?.(username, sharedPassword);
-    } catch (error) {
-      setSharedConnected(false);
-      localStorage.removeItem(savedLoginKey);
-      setNoticeDialog({ title: "共享数据", message: formatSharedLoginError(formatSharedError(error), getRawErrorMessage(error)) });
+      setDraftSharedPassword("");
+      try {
+        await refreshSharedSessions(username, password, isCurrent);
+      } catch (error) {
+        if (!action && isCurrent()) {
+          setNoticeDialog({ title: "共享数据", message: `已登录，但加载共享列表失败。可在共享数据页刷新。\n${formatSharedLoginFailure(error)}` });
+        }
+      }
+      if (isCurrent()) action?.(username, password);
     } finally {
-      setSharedLoading(false);
+      if (isCurrent()) setSharedLoginPending(false);
     }
   }
 
   function ensureSharedConnected(action: (u: string, p: string) => void) {
     if (sharedConnected) { action(sharedUsername.trim(), sharedPassword); return; }
     postLoginAction.current = action;
+    if (sharedEmergency) { openSharedLogin(); return; }
+    const attempt = sharedLoginAttempt.current;
     tryAutoLogin().then((creds) => {
+      if (attempt !== sharedLoginAttempt.current) return;
       if (creds) {
         const act = postLoginAction.current;
         postLoginAction.current = null;
         act?.(creds.u, creds.p);
       } else {
-        setSharedLoginOpen(true);
+        openSharedLogin();
       }
     });
   }
@@ -7332,8 +7449,8 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
               </span>
             </>
           ) : null}
-          <button type="button" className="top-stats-user-area" aria-label={sharedConnected ? "账户与退出" : "登录"} onClick={() => { if (sharedConnected) { setConfirmDialog({ title: "退出登录", message: "确定要退出登录吗？", confirmText: "退出", onConfirm: () => { setSharedConnected(false); setSharedUsername(""); setSharedPassword(""); setSharedSessions([]); setSelectedSharedSessionIds([]); localStorage.removeItem(savedLoginKey); } }); } else { setSharedLoginOpen(true); } }}>
-            <CircleUser className={`top-stats-user${sharedConnected ? " logged-in" : ""}`} size={16} />
+          <button type="button" className="top-stats-user-area" aria-label={sharedEmergency ? "本机应急模式与退出" : sharedConnected ? "账户与退出" : "登录"} title={sharedEmergency ? "本机应急模式" : undefined} onClick={() => { if (sharedLogin) { setConfirmDialog({ title: "退出登录", message: sharedEmergency ? "确定要退出本机应急模式吗？" : "确定要退出登录吗？", confirmText: "退出", onConfirm: signOutSharedData }); } else { openSharedLogin(); } }}>
+            <CircleUser className={`top-stats-user${sharedLogin ? " logged-in" : ""}`} size={16} />
           </button>
         </span>
       </section>
@@ -8144,9 +8261,9 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
                   </div>
                 ) : (
                   <div className="shared-data-empty">
-                    <strong>共享数据尚未连接</strong>
+                    <strong>{sharedEmergency ? "当前为本机应急模式" : "共享数据尚未连接"}</strong>
                     <span>连接后可以查看、上传和导入共享数据。</span>
-                    <button onClick={() => setSharedLoginOpen(true)} type="button">连接共享库</button>
+                    <button onClick={openSharedLogin} type="button">连接共享库</button>
                   </div>
                 )}
               </div>
@@ -8171,7 +8288,7 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
                 <div className="data-actions-shared-row">
                   <button disabled={!sharedConnected || sharedLoading || numbers.length === 0} onClick={() => { ensureSharedConnected((u, p) => void uploadSharedData(undefined, u, p)); }} type="button">上传当前</button>
                   <button disabled={!sharedConnected || sharedLoading || selectedSharedSessionIds.length === 0} onClick={() => void importSharedToLocal()} type="button">导入本地</button>
-                  <button disabled={!sharedConnected || sharedLoading} onClick={() => { setSharedConnected(false); setSharedSessions([]); setTransferSessions([]); setTableTransferSession(null); setTableTransferSelected(false); setSelectedSharedSessionIds([]); setSelectedTransferIds([]); localStorage.removeItem(savedLoginKey); }} type="button">退出登录</button>
+                  <button disabled={!sharedLogin || sharedLoading} onClick={signOutSharedData} type="button">退出登录</button>
                 </div>
               </footer>
             </>
@@ -8210,9 +8327,9 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
                   </div>
                 ) : (
                   <div className="shared-data-empty">
-                    <strong>临时数据尚未连接</strong>
+                    <strong>{sharedEmergency ? "当前为本机应急模式" : "临时数据尚未连接"}</strong>
                     <span>连接后可以查看最近 10 条传输数据。</span>
-                    <button onClick={() => setSharedLoginOpen(true)} type="button">连接共享库</button>
+                    <button onClick={openSharedLogin} type="button">连接共享库</button>
                   </div>
                 )}
               </div>
@@ -10331,7 +10448,7 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
                 </section>
                 <section className="config-card config-bets">
                   <h2><span>显示</span></h2>
-                  {sharedConnected ? (
+                  {sharedLogin ? (
                     <>
                       <div className="config-device-mode-options" role="radiogroup" aria-label="设备模式">
                         {([
@@ -10383,7 +10500,7 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
                     </label>
                   )}
                 </section>
-                {sharedConnected ? (
+                {sharedLogin ? (
                   <section className="config-card config-bets">
                     <h2><span>游戏</span></h2>
                     <div className="config-game-animation-row">
@@ -10519,9 +10636,9 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
                       </div>
                     ) : (
                       <div className="shared-data-empty">
-                        <strong>共享桌子尚未连接</strong>
+                        <strong>{sharedEmergency ? "当前为本机应急模式" : "共享桌子尚未连接"}</strong>
                         <span>连接后可以查看云端桌子数据。</span>
-                        <button onClick={() => setSharedLoginOpen(true)} type="button">连接共享库</button>
+                      <button onClick={openSharedLogin} type="button">连接共享库</button>
                       </div>
                     )}
                   </div>
@@ -11095,18 +11212,21 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
       {sharedLoginOpen ? (
         <MessageDialog
           title="登录"
-          onClose={() => { setSharedLoginOpen(false); postLoginAction.current = null; }}
+          onClose={closeSharedLogin}
           actions={
             <>
               <button
                 className="primary-action"
-                disabled={sharedLoading || !sharedUsername.trim() || !sharedPassword}
+                disabled={sharedLoginPending || !draftSharedUsername.trim() || !draftSharedPassword}
                 onClick={() => void connectSharedData()}
                 type="button"
               >
-                {sharedLoading ? "登录中" : "登录"}
+                {sharedLoginPending ? "登录中" : "登录"}
               </button>
-              <button onClick={() => { setSharedLoginOpen(false); postLoginAction.current = null; }} type="button">取消</button>
+              {!sharedEmergency ? (
+                <button disabled={sharedLoginPending || !draftSharedUsername.trim() || !draftSharedPassword} onClick={() => void connectEmergencyMode()} type="button">应急登录</button>
+              ) : null}
+              <button onClick={closeSharedLogin} type="button">取消</button>
             </>
           }
         >
@@ -11115,17 +11235,19 @@ export function App({ active = true, onReturnToLobby }: { active?: boolean; onRe
               用户名
               <input
                 autoComplete="username"
-                onChange={(event) => setSharedUsername(event.target.value)}
-                value={sharedUsername}
+                onChange={(event) => setDraftSharedUsername(event.target.value)}
+                readOnly={sharedLoginPending}
+                value={draftSharedUsername}
               />
             </label>
             <label className="field-label">
               密码
               <input
                 autoComplete="current-password"
-                onChange={(event) => setSharedPassword(event.target.value)}
+                onChange={(event) => setDraftSharedPassword(event.target.value)}
+                readOnly={sharedLoginPending}
                 type="password"
-                value={sharedPassword}
+                value={draftSharedPassword}
               />
             </label>
           </div>
@@ -11911,6 +12033,7 @@ function makeUniqueSessionName(baseName: string, sessions: SavedSession[]): stri
 }
 
 function formatSharedError(error: unknown): string {
+  if (error instanceof SharedRequestError && error.kind === "timeout") return "共享库响应超时，请重试。";
   const message = error instanceof Error ? error.message : String(error);
   if (message.includes("Invalid shared access code")) return "访问密码不正确。";
   if (message.includes("Invalid shared user")) return "用户名或密码不正确。";
@@ -11920,18 +12043,27 @@ function formatSharedError(error: unknown): string {
   return message || "共享数据操作失败。";
 }
 
-function getRawErrorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message || error.name;
-  try {
-    return typeof error === "string" ? error : JSON.stringify(error);
-  } catch {
-    return String(error);
+function formatSharedLoginFailure(error: unknown): string {
+  let detail = "未知错误";
+  let message = "登录服务请求失败，请稍后重试。";
+  if (error instanceof SharedRequestError) {
+    if (error.kind === "network") {
+      message = "此设备无法连接共享库，请尝试切换 Wi-Fi 或移动数据。";
+      detail = "网络请求失败";
+    } else if (error.kind === "timeout") {
+      message = "共享库响应超时，请稍后重试。";
+      detail = "请求超时";
+    } else if (error.kind === "http") {
+      detail = `HTTP ${error.status}`;
+      if (error.status === 540) message = "共享库项目已暂停，请联系管理员恢复。";
+      else if (error.status === 429) message = "共享库请求过于频繁，请稍后重试。";
+      else if (error.status === 401 || error.status === 403) message = "共享库拒绝了请求，请联系管理员检查配置。";
+      else if (isSharedServiceUnavailable(error)) message = "共享库服务暂时不可用，请稍后重试。";
+    } else {
+      detail = "响应格式异常";
+    }
   }
-}
-
-function formatSharedLoginError(message: string, raw: string): string {
-  const rawText = raw.trim();
-  return rawText ? `${message}\n原始错误：${rawText}` : message;
+  return `${message}\n诊断：${detail} · ${new Date().toISOString()}`;
 }
 
 function sortRefineRows(

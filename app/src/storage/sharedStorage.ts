@@ -2,6 +2,24 @@ import type { RouletteNumber } from "../core/roulette";
 
 const supabaseUrl = "https://hspjxwyyyxcuneksuudt.supabase.co";
 const supabaseKey = "sb_publishable_pe9BMGuDN6XpS8XVS0oXYQ_OaUjpbjp";
+const requestTimeoutMs = 8_000;
+
+export class SharedRequestError extends Error {
+  constructor(
+    readonly kind: "network" | "timeout" | "http" | "response",
+    message: string,
+    readonly status?: number,
+  ) {
+    super(message);
+  }
+}
+
+export function isSharedServiceUnavailable(error: unknown): boolean {
+  return error instanceof SharedRequestError && (
+    error.kind === "network" || error.kind === "timeout" ||
+    (error.kind === "http" && error.status !== undefined && error.status >= 500 && error.status < 600)
+  );
+}
 
 export interface SharedSession {
   id: string;
@@ -35,24 +53,40 @@ interface TransferSessionRow {
   created_at: string;
 }
 
-async function rpc<T>(functionName: string, body: Record<string, unknown>): Promise<T> {
-  const response = await fetch(`${supabaseUrl}/rest/v1/rpc/${functionName}`, {
-    body: JSON.stringify(body),
-    headers: {
-      apikey: supabaseKey,
-      Authorization: `Bearer ${supabaseKey}`,
-      "Content-Type": "application/json",
-    },
-    method: "POST",
-  });
-
-  if (!response.ok) {
-    const message = await response.text();
-    throw new Error(message || `Supabase request failed: ${response.status}`);
+async function rpc<T>(functionName: string, body: Record<string, unknown>, timeoutMs?: number): Promise<T> {
+  const controller = new AbortController();
+  const timer = timeoutMs === undefined ? undefined : setTimeout(() => controller.abort(), timeoutMs);
+  let status: number | undefined;
+  try {
+    const response = await fetch(`${supabaseUrl}/rest/v1/rpc/${functionName}`, {
+      body: JSON.stringify(body),
+      headers: {
+        apikey: supabaseKey,
+        Authorization: `Bearer ${supabaseKey}`,
+        "Content-Type": "application/json",
+      },
+      method: "POST",
+      signal: controller.signal,
+    });
+    status = response.status;
+    const text = await response.text();
+    if (!response.ok) {
+      throw new SharedRequestError("http", text || `Supabase request failed: ${status}`, status);
+    }
+    return (text ? JSON.parse(text) : undefined) as T;
+  } catch (error) {
+    if (error instanceof SharedRequestError) throw error;
+    // HTTP rejections remain rejections even if reading their body fails.
+    if (status !== undefined && status >= 400) {
+      throw new SharedRequestError("http", `Supabase request failed: ${status}`, status);
+    }
+    if (controller.signal.aborted) throw new SharedRequestError("timeout", "Supabase request timed out");
+    if (error instanceof TypeError) throw new SharedRequestError("network", "Failed to fetch");
+    if (error instanceof SyntaxError) throw new SharedRequestError("response", "Invalid Supabase response", status);
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
-
-  const text = await response.text();
-  return text ? (JSON.parse(text) as T) : (undefined as unknown as T);
 }
 
 function normalizeRow(row: SharedSessionRow): SharedSession {
@@ -80,17 +114,24 @@ function normalizeNumbers(values: readonly number[]): RouletteNumber[] {
 }
 
 export async function checkSharedAccess(username: string, password: string): Promise<boolean> {
-  return rpc<boolean>("londoner_check_access", {
+  const result = await rpc<unknown>("londoner_check_access", {
     p_password: password,
     p_username: username,
-  });
+  }, requestTimeoutMs);
+  if (typeof result !== "boolean") throw new SharedRequestError("response", "Invalid login response", 200);
+  return result;
+}
+
+export async function checkSharedLoginAvailability(): Promise<void> {
+  // A successful response with empty credentials confirms the login endpoint is reachable.
+  await checkSharedAccess("", "");
 }
 
 export async function listSharedSessions(username: string, password: string): Promise<SharedSession[]> {
   const rows = await rpc<SharedSessionRow[]>("londoner_list_sessions", {
     p_password: password,
     p_username: username,
-  });
+  }, requestTimeoutMs);
   return rows.map(normalizeRow);
 }
 
