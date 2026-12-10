@@ -1,5 +1,7 @@
 import { lazy, useEffect, useLayoutEffect, useState } from "react";
 import { GameLoader } from "./GameLoader";
+// Include roulette in the lobby bundle so entering it needs no extra download.
+import { App as RouletteApp } from "../App";
 import { ArrowRight, Settings2 } from "lucide-react";
 import { BlackjackGame } from "./BlackjackGame";
 import { PlayingCard, RouletteEmblem, SandsDialog, SandsMark } from "./SandsShared";
@@ -10,7 +12,6 @@ import "./sands.css";
 import "./sicBo.css";
 import "./touchControls.css";
 
-const RouletteApp = lazy(() => import("../App").then(({ App }) => ({ default: App })));
 const SicBoGame = lazy(() => import("./SicBoGame").then(({ SicBoGame }) => ({ default: SicBoGame })));
 const BaccaratGame = lazy(() => import("./BaccaratGame").then(({ BaccaratGame }) => ({ default: BaccaratGame })));
 const HoldemGame = lazy(() => import("./HoldemGame").then(({ HoldemGame }) => ({ default: HoldemGame })));

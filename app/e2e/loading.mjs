@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const dist=fileURLToPath(new URL('../dist/',import.meta.url));
+const dist=process.env.LOADING_TEST_DIST??fileURLToPath(new URL('../dist/',import.meta.url));
 const browserCache=fileURLToPath(new URL('../.playwright-browsers',import.meta.url));
 if(existsSync(browserCache))process.env.PLAYWRIGHT_BROWSERS_PATH=browserCache;
 const {chromium,expect}=await import('@playwright/test');
@@ -84,6 +84,44 @@ try{
   await saved(broken.page);await broken.context.close();
  }
  console.log('Missing deployed JS/CSS: error boundary and reload recovery passed');
+
+ for(const mobile of [true,false]){
+  const roulette=await createPage(mobile);
+  const loginRequests=[];
+  await roulette.context.route('https://**/rest/v1/rpc/**',route=>{loginRequests.push(route.request().url());return route.abort();});
+  await roulette.page.goto(base+'#lobby');f=await frame(roulette.page);
+  await f.getByRole('button',{name:'二十一点',exact:true}).click();
+  await expect(f.locator('.sands-blackjack-host')).toBeVisible();
+  await f.getByRole('button',{name:'返回大厅',exact:true}).click();
+  // Emulate losing the network, or a new release replacing old assets, after
+  // the lobby has loaded. Opening roulette must not fetch another JS/CSS file.
+  const scripts=[];
+  await roulette.context.route('**/assets/**',route=>{
+   if(!/\.(js|css)$/.test(new URL(route.request().url()).pathname))return route.continue();
+   scripts.push(route.request().url());
+   return route.abort();
+  });
+  await f.getByRole('button',{name:'轮盘',exact:true}).click();
+  await expect(f.locator('.app-shell')).toBeVisible();
+  await expect(f.getByRole('button',{name:'登录',exact:true})).toBeVisible();
+  assert.deepEqual(scripts,[]);
+  assert.deepEqual(loginRequests,[]);
+  await saved(roulette.page);await roulette.context.close();
+ }
+ console.log('Roulette opens from the loaded lobby on desktop and mobile without more scripts, styles or login requests');
+
+ const savedLogin=await createPage();
+ await savedLogin.context.addInitScript(()=>{
+  localStorage.setItem('londoner.sharedLogin',JSON.stringify({u:'test-fixture',p:'test-fixture'}));
+ });
+ let loginStarted=false;
+ await savedLogin.context.route('https://**/rest/v1/rpc/**',()=>{loginStarted=true;});
+ await savedLogin.page.goto(base+'#roulette',{waitUntil:'domcontentloaded'});f=await frame(savedLogin.page);
+ await expect.poll(()=>loginStarted).toBe(true);
+ await expect(f.locator('.app-shell')).toBeVisible();
+ await expect(f.getByRole('button',{name:'登录',exact:true})).toBeVisible();
+ await saved(savedLogin.page);await savedLogin.context.close();
+ console.log('Direct roulette link opens while the saved-login request is still pending');
 
  const controlled=await createPage();await seedWorker(controlled.page);
  // The versioned link reaches new HTML while the old worker still controls it.
